@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Chess Coach</string>
+    <string name="review_title">Game review</string>
+    <string name="capture_channel">Screen coaching</string>
+</resources>
