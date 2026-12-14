@@ -6,6 +6,37 @@ Chess Coach reads a chessboard from your screen during puzzles and games against
 - Runs entirely on the phone. Board reading is plain on-device pixel analysis, and positions are analysed by Stockfish over UCI, or by a small built-in engine when Stockfish isn't available.
 - Every position is strictly validated as FEN before it reaches the engine.
 
+## What's new in 0.3
+
+- **★ Best move button.** It reads the live board right now, even if the coach missed earlier moves, runs a deeper Stockfish search, and says the strongest move, why it works, the expected reply and the evaluation. It works in Puzzles and Bot games.
+- **⟳ Scan button.** It re-reads the board now and tells you whose move it is.
+- **Works without the floating card.** Best move, Scan and Stop are buttons in the notification, which also shows the latest message. There's also a **Best move** Quick Settings tile.
+- **Help for a blocked card permission.** Shown on the home screen: App info → ⋮ → Allow restricted settings. Xiaomi and Samsung variants are covered too.
+- **Stockfish always bundled.** If the release download fails, the build compiles Stockfish from source with the Android NDK.
+
+## What's new in 0.2
+
+- **New board reader.** It fills in each piece's outline, so white pieces on light squares are no longer misread as black. It also scores every legal move against what it sees instead of trusting each square, so one unclear square can't block move detection. Tested on full-width boards with coordinate labels, last-move highlights, shaded pieces, scaling blur and noise, across 4 colour themes and both orientations, over a 20-move game with captures and castling on both sides.
+- **Learns as you play.** Each confirmed move teaches it how your app draws that piece. New games are detected automatically.
+- **Live mini-board** on the floating card shows exactly what the coach reads.
+- **What the coach sees** screen: the captured screen with the detected board outlined, the position it reads, and a status checklist. Snapshots save to Pictures/ChessCoach so you can share them.
+- **Mark the board by hand**: tap two corners if automatic finding fails.
+- **Speaks only when something changes.** No more repeated messages.
+- **Vibration patterns**: a tick for your move, a double tap for "your turn", a long buzz for a mistake.
+- **Full-screen capture on Android 14+**, so the coach keeps seeing the board when you switch apps.
+- **New dark, high-contrast design** with a setup checklist.
+
+## Troubleshooting
+
+| What happens | What to do |
+|---|---|
+| "Board seen: show the starting position once" | Start a new game in your chess app. It's needed once per piece style. |
+| The mini-board doesn't match your app | Tap **Find** on the card. If it still doesn't match, open **What the coach sees → Mark the board by hand**. |
+| Nothing happens at all | Open **What the coach sees**. If no screen was captured, start coaching again and choose **Entire screen**. |
+| Floating card permission is blocked or greyed out | Settings → Apps → Chess Coach → ⋮ (top right) → **Allow restricted settings**, then allow "Display over other apps". On Xiaomi: Other permissions → Display pop-up windows. You can also skip the card and use the notification buttons or the Quick Settings tile. |
+| Best move seems weak | Home screen checklist: "Stockfish engine installed" must be green. If it isn't, check the **Add Stockfish** step in the Actions log. |
+| Still stuck | **What the coach sees → Save snapshot**, then share the image from Pictures/ChessCoach. |
+
 ## Fair play
 
 | Mode | Live analysis and hints | Use it for |
@@ -32,10 +63,11 @@ Chess.com, Lichess and other sites ban engine help in games against people. Keep
  │                          saved templates on a puzzle board (orientation auto-detect)  │
  │           BoardRecognizer  per-square foreground mask → empty / colour / piece type   │
  │                                   │  Array<Piece?>[64]                                │
- │ pipeline/ stability filter (same grid N frames in a row; ignores animations)          │
- │                                   ▼                                                   │
- │ tracking/ GameTracker   finds the 1 or 2 legal moves that explain the change;          │
- │                         otherwise rebuilds the position and validates it as FEN       │
+ │                                   │  per-square likelihoods (empty / 12 piece kinds)  │
+ │ tracking/ GameTracker   scores "no change", every legal move and move+reply against    │
+ │                         the evidence; best fit must win by a margin. Otherwise it      │
+ │                         repairs the reading to the most likely legal position (FEN)   │
+ │ pipeline/ same decision on N frames in a row (ignores animations), learns templates    │
  │                                   ▼  PlyRecord(before, move, SAN, after)              │
  │ chess/    Fen.validate  strict: charset, 6 fields, ranks, kings, pawns, castling,      │
  │                         en passant, counters, check legality                          │
@@ -66,10 +98,10 @@ core/                               pure Kotlin/JVM library (no Android dependen
     explain/   MoveExplainer.kt
     tracking/  GameTracker.kt
     vision/    Vision.kt (locator, calibrator, recogniser, template codec)
-    sim/       MockBoardSimulator.kt (synthetic screenshots + scripted game)
+    sim/       MockBoardSimulator.kt (simple synthetic screenshots)  RealisticRenderer.kt (harsh phone-like screenshots)
     review/    GameReview.kt
     pipeline/  CoachPipeline.kt (modes, settings, events)
-  src/test/kotlin/…   FenValidatorTest  MoveExplainerTest  ChessRulesTest (perft)  PipelineSimulatorTest
+  src/test/kotlin/…   FenValidatorTest  MoveExplainerTest  ChessRulesTest (perft)  PipelineSimulatorTest  RealisticVisionTest
 app/                                Android shell
   src/main/AndroidManifest.xml
   src/main/java/com/assistivechess/app/
@@ -77,8 +109,11 @@ app/                                Android shell
     ScreenCaptureService.kt  MediaProjection foreground service (Android 14+ compliant)
     HudOverlay.kt            floating card: Hint / Repeat / Board / Calib. / Stop
     Speaker.kt               TextToSpeech wrapper
-    MainActivity.kt          mode, speech, permissions, start/stop, offline demo
+    MainActivity.kt          home: status, setup checklist, mode, voice, tools
+    DiagnosticsActivity.kt   "What the coach sees": capture, board outline, read position, fixes
     ReviewActivity.kt        post-game dashboard + evaluation graph
+    Widgets.kt               mini-board, board marker overlay, haptics, palette
+    UiKit.kt                 shared dark, high-contrast view styling
   src/main/jniLibs/arm64-v8a/libstockfish.so   (added by CI, not committed)
 ```
 

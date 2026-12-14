@@ -14,13 +14,15 @@ import com.assistivechess.core.explain.Verbosity
 import com.assistivechess.core.review.AnalyzedPly
 import com.assistivechess.core.review.GameReview
 import com.assistivechess.core.review.ReviewBuilder
+import com.assistivechess.core.tracking.Decision
 import com.assistivechess.core.tracking.GameTracker
 import com.assistivechess.core.tracking.PlyRecord
-import com.assistivechess.core.tracking.TrackResult
 import com.assistivechess.core.vision.BoardRecognizer
+import com.assistivechess.core.vision.BoardRect
 import com.assistivechess.core.vision.Calibration
 import com.assistivechess.core.vision.CalibrationResult
 import com.assistivechess.core.vision.Calibrator
+import com.assistivechess.core.vision.Recognition
 import com.assistivechess.core.vision.RgbFrame
 
 enum class CoachMode(val label: String, val allowsLiveAnalysis: Boolean) {
@@ -37,8 +39,9 @@ data class CoachSettings(
     val verbosity: Verbosity = Verbosity.DETAILED,
     val autoHint: Boolean = false,
     val limits: SearchLimits = SearchLimits(),
+    /** Deeper search used when the player presses "Best move". */
+    val bestMoveLimits: SearchLimits = SearchLimits(depth = 22, moveTimeMs = 1500),
     val stableFrames: Int = 2,
-    val minConfidence: Float = 0.15f,
 )
 
 sealed class CoachEvent {
@@ -85,8 +88,6 @@ class CoachPipeline(
     private val evalCache = HashMap<String, EngineResult>()
     private val analyzed = ArrayList<AnalyzedPly>()
     private val pendingAnalysis = ArrayList<PlyRecord>()
-    private var candidate: Array<Piece?>? = null
-    private var candidateCount = 0
     private var hintLevel = 0
     private var gameResult: String? = null
     var lastSpeech: String = ""
@@ -97,26 +98,39 @@ class CoachPipeline(
 
     // ------------------------------------------------------------------ calibration
 
-    fun calibrateFromStart(frame: RgbFrame): Boolean = when (val r = Calibrator.fromStartPosition(frame)) {
-        is CalibrationResult.Success -> { applyCalibration(r.calibration, Position.start()); true }
-        is CalibrationResult.Failure -> { emit(CoachEvent.Status(r.reason)); false }
+    /** Board area marked by hand (screen-frame pixels); skips automatic board search. */
+    var manualRect: BoardRect? = null
+
+    /** Last reading, for the live mini-board and the "what the coach sees" screen. */
+    @Volatile var lastRecognition: Recognition? = null
+        private set
+    @Volatile var lastFrame: RgbFrame? = null
+        private set
+
+    /**
+     * Calibrates from the starting position. Returns the failure (or null on success)
+     * so the caller can decide how often to tell the user.
+     */
+    fun calibrateFromStart(frame: RgbFrame): CalibrationResult {
+        lastFrame = frame
+        val r = Calibrator.fromStartPosition(frame, manualRect)
+        if (r is CalibrationResult.Success) applyCalibration(r.calibration, Position.start())
+        return r
     }
 
-    /** Use previously saved templates on a mid-game or puzzle board. */
+    /** Uses previously learned piece templates on a game in progress or a puzzle. */
     fun calibrateWithSaved(frame: RgbFrame, saved: Calibration): Boolean {
-        val r = Calibrator.reuse(frame, saved)
-        if (r !is CalibrationResult.Success) { emit(CoachEvent.Status((r as CalibrationResult.Failure).reason)); return false }
+        lastFrame = frame
+        val r = Calibrator.reuse(frame, saved, manualRect)
+        if (r !is CalibrationResult.Success) return false
+        val rec = BoardRecognizer(r.calibration).recognize(frame)
+        val pos = GameTracker.positionFromRecognition(rec, r.calibration.bottomSide) ?: return false
         calibration = r.calibration
         recognizer = BoardRecognizer(r.calibration)
         userSide = r.calibration.bottomSide
         resetGameState()
-        val grid = recognizer!!.recognize(frame).grid
-        val pos = GameTracker.positionFromGrid(grid, userSide) ?: GameTracker.positionFromGrid(grid, userSide.opposite)
-        if (pos == null) {
-            emit(CoachEvent.Status("I found the board but could not read a legal position yet."))
-            return true
-        }
         tracker.reset(pos)
+        lastRecognition = rec
         emit(CoachEvent.Calibrated(userSide, "Board found. You are playing ${userSide.spoken}. ${pos.sideToMove.spoken} to move."))
         return true
     }
@@ -132,32 +146,70 @@ class CoachPipeline(
 
     private fun resetGameState() {
         analyzed.clear(); pendingAnalysis.clear(); evalCache.clear()
-        candidate = null; candidateCount = 0; hintLevel = 0; gameResult = null
+        pendingKey = null; pendingCount = 0; hintLevel = 0; gameResult = null; unclearFrames = 0
     }
 
     // ------------------------------------------------------------------ frames
 
+    private var pendingKey: String? = null
+    private var pendingCount = 0
+    private var unclearFrames = 0
+
     fun onFrame(frame: RgbFrame) {
         val rec = recognizer ?: return
+        lastFrame = frame
         val r = rec.recognize(frame)
-        if (r.confidence < settings.minConfidence) return
-        onGrid(r.grid)
+        lastRecognition = r
+        if (onRecognition(r) !is Decision.Unclear) lastClearFrame = frame
     }
 
-    /** Entry point that bypasses vision (simulator, tests). Debounces animations. */
-    fun onGrid(grid: Array<Piece?>) {
-        val prev = candidate
-        if (prev != null && prev.contentEquals(grid)) candidateCount++ else { candidate = grid.copyOf(); candidateCount = 1 }
-        if (candidateCount != settings.stableFrames) return
-        when (val t = tracker.observe(grid, userSide)) {
-            TrackResult.NoChange -> {}
-            is TrackResult.Moves -> t.plies.forEach { handlePly(it) }
-            is TrackResult.Resynced -> {
-                resetGameState()
-                candidate = grid.copyOf(); candidateCount = settings.stableFrames
-                emit(CoachEvent.PositionChanged(t.position, "New position detected. ${t.position.sideToMove.spoken} to move."))
+    /** Latest frame in which the board was clearly readable (not covered by a menu or the notification shade). */
+    @Volatile var lastClearFrame: RgbFrame? = null
+        private set
+
+    /** Entry point that bypasses vision (simulator, tests). */
+    fun onGrid(grid: Array<Piece?>) = onRecognition(Recognition.exact(grid))
+
+    /** A decision must repeat on [CoachSettings.stableFrames] frames in a row (ignores animations). */
+    fun onRecognition(r: Recognition): Decision {
+        val d = tracker.evaluate(r, userSide)
+        if (d.key == pendingKey) pendingCount++ else { pendingKey = d.key; pendingCount = 1 }
+        if (d is Decision.Unclear) {
+            unclearFrames++
+            if (unclearFrames == UNCLEAR_WARN_FRAMES) emit(CoachEvent.Status(d.reason))
+            return d
+        }
+        unclearFrames = 0
+        // A whole new position (new game, puzzle) must be seen for longer than a move,
+        // so a pop-up briefly covering part of the board can't reset the game.
+        val needed = if (d is Decision.NewPosition) settings.stableFrames * 2 else settings.stableFrames
+        if (pendingCount != needed) return d
+        when (d) {
+            is Decision.Moves -> {
+                val plies = tracker.apply(d)
+                learnFrom(r, plies)
+                plies.forEach { handlePly(it) }
             }
-            is TrackResult.Rejected -> {}
+            is Decision.NewPosition -> {
+                tracker.apply(d)
+                val keep = settings
+                resetGameState()
+                pendingKey = d.key; pendingCount = keep.stableFrames * 2
+                val text = if (d.isNewGame) "New game. You are playing ${userSide.spoken}." else "New position. ${d.position.sideToMove.spoken} to move."
+                emit(CoachEvent.PositionChanged(d.position, text))
+            }
+            else -> {}
+        }
+        return d
+    }
+
+    /** Every confirmed move teaches the recogniser how this app draws the moved piece. */
+    private fun learnFrom(r: Recognition, plies: List<PlyRecord>) {
+        val cal = calibration ?: return
+        val patches = r.patches ?: return
+        for (p in plies) {
+            val piece = p.after[p.move.to] ?: continue
+            cal.learn(piece.type, patches[p.move.to].mask)
         }
     }
 
@@ -212,6 +264,65 @@ class CoachPipeline(
         return e
     }
 
+    /**
+     * Reads [frame] right now (no waiting for stable frames) and brings the
+     * tracked position up to date: catches up on moves, or adopts a new position.
+     */
+    fun syncNow(frame: RgbFrame?): Position {
+        val rz = recognizer
+        if (frame != null && rz != null) {
+            val r = rz.recognize(frame)
+            lastRecognition = r
+            when (val d = tracker.evaluate(r, userSide)) {
+                is Decision.Moves -> {
+                    val plies = tracker.apply(d)
+                    learnFrom(r, plies)
+                    plies.forEach { handlePly(it) }
+                }
+                is Decision.NewPosition -> {
+                    tracker.apply(d)
+                    resetGameState()
+                }
+                else -> {}
+            }
+            pendingKey = null; pendingCount = 0
+        }
+        return tracker.current
+    }
+
+    /** "Best move" button: deeper engine search on the live board, spoken with the reasons. */
+    fun bestMoveNow(frame: RgbFrame?): CoachEvent {
+        val e = when {
+            !settings.mode.allowsLiveAnalysis ->
+                CoachEvent.Status("Best move is off in narrate mode. Choose Puzzles or Bot games on the main screen.")
+            !isCalibrated -> CoachEvent.Status("I can't see the board yet. Open your chess app, then press Scan.")
+            else -> {
+                val pos = syncNow(frame)
+                when {
+                    pos.legalMoves().isEmpty() -> CoachEvent.Status("The game is over.")
+                    pos.sideToMove != userSide -> CoachEvent.Status("It's your opponent's turn. Press Best move again when it's your move.")
+                    else -> {
+                        val r = engine.analyze(pos, settings.bestMoveLimits)
+                        evalCache[pos.key()] = r
+                        CoachEvent.Hint(3, explainer.bestMove(pos, r))
+                    }
+                }
+            }
+        }
+        emit(e)
+        return e
+    }
+
+    /** "Scan" button: re-read the board now and say what the coach sees. */
+    fun scanNow(frame: RgbFrame?): CoachEvent {
+        if (!isCalibrated) return CoachEvent.Status("Looking for the board.").also { emit(it) }
+        val pos = syncNow(frame)
+        val turn = if (pos.sideToMove == userSide) "It's your move." else "It's your opponent's move."
+        val e = CoachEvent.Status("Board scanned. You are ${userSide.spoken}. $turn ${pos.legalMoves().size} legal moves.")
+        emit(e)
+        return e
+    }
+
     fun describeBoard(): String {
         val text = Notation.describeBoard(tracker.current)
         emit(CoachEvent.Status(text))
@@ -234,6 +345,8 @@ class CoachPipeline(
 
     private fun analyze(pos: Position): EngineResult =
         evalCache.getOrPut(pos.key()) { engine.analyze(pos, settings.limits) }
+
+    private companion object { const val UNCLEAR_WARN_FRAMES = 8 }
 
     private fun emit(e: CoachEvent) {
         lastSpeech = e.speech

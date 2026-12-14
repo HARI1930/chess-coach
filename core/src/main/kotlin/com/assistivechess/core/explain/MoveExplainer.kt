@@ -119,6 +119,18 @@ class MoveExplainer(var verbosity: Verbosity = Verbosity.DETAILED) {
         return "Suggested move: ${Notation.spoken(position, best)}. That is ${Notation.san(position, best)}. $why"
     }
 
+    /** Text for the "Best move" button: the move, why, and what the engine expects. */
+    fun bestMove(position: Position, result: EngineResult): String {
+        val best = result.bestMove ?: return "There are no legal moves in this position."
+        val reasons = themesOf(position, best).filter { !it.theme.isNegative() }.map { it.phrase }
+        val why = if (reasons.isEmpty()) "" else " It ${joinPhrases(reasons)}."
+        val reply = result.principalVariation.getOrNull(1)?.let { r ->
+            val after = position.applyUnchecked(best)
+            if (after.isLegal(r)) " Expected reply: ${Notation.san(after, r)}." else ""
+        } ?: ""
+        return "Best move: ${Notation.spoken(position, best)}. That is ${Notation.san(position, best)}.$why$reply ${result.evaluation.spoken()}."
+    }
+
     // ------------------------------------------------------------------ patterns
 
     fun themesOf(before: Position, move: Move): List<ThemeHit> {

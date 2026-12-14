@@ -63,7 +63,7 @@ class PipelineSimulatorTest {
         val events = ArrayList<CoachEvent>()
         val pipeline = CoachPipeline(MockEngine(), CoachSettings(mode = CoachMode.BOT_PRACTICE, limits = SearchLimits(depth = 3))) { events += it }
         val steps = MockBoardSimulator().steps()
-        assertTrue(pipeline.calibrateFromStart(steps.first().frame))
+        assertTrue(pipeline.calibrateFromStart(steps.first().frame) is CalibrationResult.Success)
         for (s in steps) repeat(3) { pipeline.onFrame(s.frame) } // repeated frames = stable screen
 
         val moves = events.filterIsInstance<CoachEvent.MovePlayed>()
@@ -89,7 +89,7 @@ class PipelineSimulatorTest {
     @Test fun hintsRespectTurnAndMode() {
         val events = ArrayList<CoachEvent>()
         val p = CoachPipeline(MockEngine(), CoachSettings(mode = CoachMode.PUZZLE, limits = SearchLimits(depth = 2))) { events += it }
-        assertTrue(p.calibrateFromStart(renderer.render(Position.start())))
+        assertTrue(p.calibrateFromStart(renderer.render(Position.start())) is CalibrationResult.Success)
         val hint = p.requestHint()
         assertTrue(hint is CoachEvent.Hint)
         assertEquals(1, (hint as CoachEvent.Hint).level)
@@ -126,8 +126,8 @@ class PipelineSimulatorTest {
         assertNull(events.filterIsInstance<CoachEvent.MovePlayed>().firstOrNull())
 
         val puzzle = Fen.parse("6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1")
-        repeat(2) { p.onGrid(puzzle.placement()) }
-        val changed = events.filterIsInstance<CoachEvent.PositionChanged>().single()
+        repeat(4) { p.onGrid(puzzle.placement()) }
+        val changed = events.filterIsInstance<CoachEvent.PositionChanged>().last()
         assertEquals(Side.WHITE, changed.position.sideToMove)
         p.requestHint()
         val h2 = p.requestHint() as CoachEvent.Hint

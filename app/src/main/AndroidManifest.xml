@@ -8,6 +8,8 @@
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <!-- Floating coaching card over the chess app. -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <!-- Distinct vibration patterns for moves and mistakes. -->
+    <uses-permission android:name="android.permission.VIBRATE" />
 
     <!-- Package visibility for the text-to-speech engine (Android 11+). -->
     <queries>
@@ -22,7 +24,7 @@
         android:icon="@android:drawable/ic_menu_compass"
         android:label="@string/app_name"
         android:supportsRtl="true"
-        android:theme="@android:style/Theme.DeviceDefault">
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
 
         <activity
             android:name=".MainActivity"
@@ -39,9 +41,26 @@
             android:exported="false"
             android:label="@string/review_title" />
 
+        <activity
+            android:name=".DiagnosticsActivity"
+            android:exported="false"
+            android:label="What the coach sees" />
+
         <service
             android:name=".ScreenCaptureService"
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
+
+        <!-- Quick Settings tile: "Best move" from the notification shade, no floating card needed. -->
+        <service
+            android:name=".BestMoveTileService"
+            android:exported="true"
+            android:icon="@android:drawable/star_on"
+            android:label="Best move"
+            android:permission="android.permission.BIND_QUICK_SETTINGS_TILE">
+            <intent-filter>
+                <action android:name="android.service.quicksettings.action.QS_TILE" />
+            </intent-filter>
+        </service>
     </application>
 </manifest>

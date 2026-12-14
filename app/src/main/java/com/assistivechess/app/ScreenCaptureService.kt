@@ -49,11 +49,12 @@ class ScreenCaptureService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == ACTION_STOP) {
-            stopSelf()
-            return START_NOT_STICKY
+        when (intent?.action) {
+            ACTION_STOP -> { stopSelf(); return START_NOT_STICKY }
+            ACTION_BEST_MOVE -> { CoachSession.bestMove(); if (projection == null) stopSelf(); return START_NOT_STICKY }
+            ACTION_SCAN -> { CoachSession.scan(); if (projection == null) stopSelf(); return START_NOT_STICKY }
         }
-        val notification = buildNotification()
+        val notification = build(this, "Open your chess app. Use Best move and Scan here or on the floating card.")
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
         } else {
@@ -100,6 +101,7 @@ class ScreenCaptureService : Service() {
         // Half resolution is plenty for reading a board and much faster.
         val w = (fullW / 2).coerceAtLeast(1)
         val h = (fullH / 2).coerceAtLeast(1)
+        CoachSession.frameScale = w.toFloat() / fullW
         val ir = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 2)
         reader = ir
         ir.setOnImageAvailableListener({ r ->
@@ -160,29 +162,6 @@ class ScreenCaptureService : Service() {
         return RgbFrame(w, h, px)
     }
 
-    private fun buildNotification(): Notification {
-        val nm = getSystemService(NotificationManager::class.java)
-        if (nm.getNotificationChannel(CHANNEL_ID) == null) {
-            nm.createNotificationChannel(NotificationChannel(CHANNEL_ID, getString(R.string.capture_channel), NotificationManager.IMPORTANCE_LOW))
-        }
-        val stop = PendingIntent.getService(
-            this, 1, Intent(this, ScreenCaptureService::class.java).setAction(ACTION_STOP),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-        val open = PendingIntent.getActivity(
-            this, 2, Intent(this, MainActivity::class.java),
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-        )
-        return Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("Chess coach is reading your screen")
-            .setContentText("Screen capture is on. Tap Stop to end it.")
-            .setSmallIcon(android.R.drawable.ic_menu_view)
-            .setOngoing(true)
-            .setContentIntent(open)
-            .addAction(Notification.Action.Builder(Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel), "Stop", stop).build())
-            .build()
-    }
-
     override fun onDestroy() {
         try { display?.release() } catch (_: Exception) {}
         try { reader?.close() } catch (_: Exception) {}
@@ -196,11 +175,55 @@ class ScreenCaptureService : Service() {
     companion object {
         private const val TAG = "ScreenCapture"
         const val ACTION_STOP = "com.assistivechess.app.STOP_CAPTURE"
+        const val ACTION_BEST_MOVE = "com.assistivechess.app.BEST_MOVE"
+        const val ACTION_SCAN = "com.assistivechess.app.SCAN"
         const val EXTRA_RESULT_CODE = "result_code"
         const val EXTRA_DATA = "projection_data"
         private const val CHANNEL_ID = "screen_coaching"
         private const val NOTIFICATION_ID = 7
         private const val FRAME_INTERVAL_MS = 400L
+
+        private fun action(ctx: Context, action: String, req: Int, label: String, icon: Int): Notification.Action {
+            val pi = PendingIntent.getService(
+                ctx, req, Intent(ctx, ScreenCaptureService::class.java).setAction(action),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            return Notification.Action.Builder(Icon.createWithResource(ctx, icon), label, pi).build()
+        }
+
+        /**
+         * The ongoing notification doubles as a control panel: Best move, Scan
+         * and Stop work from the notification shade even without the floating card.
+         */
+        fun build(ctx: Context, text: String): Notification {
+            val nm = ctx.getSystemService(NotificationManager::class.java)
+            if (nm.getNotificationChannel(CHANNEL_ID) == null) {
+                nm.createNotificationChannel(NotificationChannel(CHANNEL_ID, ctx.getString(R.string.capture_channel), NotificationManager.IMPORTANCE_LOW))
+            }
+            val open = PendingIntent.getActivity(
+                ctx, 2, Intent(ctx, MainActivity::class.java),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+            return Notification.Builder(ctx, CHANNEL_ID)
+                .setContentTitle("♞ Chess Coach is reading your screen")
+                .setContentText(text)
+                .setStyle(Notification.BigTextStyle().bigText(text))
+                .setSmallIcon(android.R.drawable.ic_menu_view)
+                .setOngoing(true)
+                .setOnlyAlertOnce(true)
+                .setContentIntent(open)
+                .addAction(action(ctx, ACTION_BEST_MOVE, 3, "★ Best move", android.R.drawable.star_on))
+                .addAction(action(ctx, ACTION_SCAN, 4, "Scan", android.R.drawable.ic_menu_search))
+                .addAction(action(ctx, ACTION_STOP, 1, "Stop", android.R.drawable.ic_menu_close_clear_cancel))
+                .build()
+        }
+
+        /** Shows the latest coach message in the notification. */
+        fun update(ctx: Context, text: String) {
+            try {
+                ctx.getSystemService(NotificationManager::class.java).notify(NOTIFICATION_ID, build(ctx, text))
+            } catch (_: Exception) {}
+        }
 
         fun start(ctx: Context, resultCode: Int, data: Intent) {
             val i = Intent(ctx, ScreenCaptureService::class.java)
