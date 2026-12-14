@@ -132,8 +132,8 @@ object BoardLocator {
     private const val MIN_SCORE = 20f
 }
 
-/** Foreground mask + colour statistics for one square. */
-class SquarePatch(val mask: FloatArray, val fgFraction: Float, val fgLuma: Float)
+/** Foreground mask + colour statistics for one square. [fine] is the 48x48 filled silhouette. */
+class SquarePatch(val mask: FloatArray, val fgFraction: Float, val fgLuma: Float, val fine: FloatArray = FloatArray(0))
 
 object PatchExtractor {
     /** Template resolution (cells per side). */
@@ -160,6 +160,7 @@ object PatchExtractor {
         // when they match the square colour (a white piece on a light square).
         val enclosed = enclosedCells(fine)
         for (k in fine.indices) if (enclosed[k]) fine[k] = 1f
+        keepLargestBlob(fine)
 
         // Colour from the body (enclosed or solid foreground), not the outline.
         val body = ArrayList<Int>()
@@ -183,7 +184,38 @@ object PatchExtractor {
             mask[j * G + i] = m
             fg += m
         }
-        return SquarePatch(mask, fg / (G * G), luma)
+        return SquarePatch(mask, fg / (G * G), luma, fine)
+    }
+
+    /** Side length of [SquarePatch.fine]. */
+    const val FINE = H
+
+    /**
+     * Keeps only the largest connected blob: coordinate labels in the square's
+     * corner, stray specks and detached badges are not part of the piece.
+     */
+    private fun keepLargestBlob(fine: FloatArray) {
+        val label = IntArray(H * H)
+        val stack = IntArray(H * H)
+        var next = 0; var bestLabel = 0; var bestSize = 0
+        for (start in fine.indices) {
+            if (fine[start] <= 0.5f || label[start] != 0) continue
+            next++
+            var sp = 0; var size = 0
+            stack[sp++] = start; label[start] = next
+            while (sp > 0) {
+                val k = stack[--sp]; size++
+                val x = k % H; val y = k / H
+                for ((nx, ny) in arrayOf(x - 1 to y, x + 1 to y, x to y - 1, x to y + 1)) {
+                    if (nx !in 0 until H || ny !in 0 until H) continue
+                    val nk = ny * H + nx
+                    if (fine[nk] > 0.5f && label[nk] == 0) { label[nk] = next; stack[sp++] = nk }
+                }
+            }
+            if (size > bestSize) { bestSize = size; bestLabel = next }
+        }
+        if (bestLabel == 0) return
+        for (k in fine.indices) if (fine[k] > 0.5f && label[k] != bestLabel) fine[k] = 0f else if (fine[k] <= 0.5f) fine[k] = minOf(fine[k], 0.5f)
     }
 
     /** Background cells not reachable from the patch border (flood fill), i.e. inside an outline. */
@@ -289,6 +321,127 @@ object Calibrator {
         val wl = whiteL.average().toFloat(); val bl = blackL.average().toFloat()
         if (abs(wl - bl) < 25f) return CalibrationResult.Failure("I can't tell the white pieces from the black ones on this board.", true)
         return CalibrationResult.Success(Calibration(rect, whiteAtBottom, templates, (maxEmpty + minOcc) / 2f, wl, bl))
+    }
+
+    /**
+     * Outline measurements of one occupied square at fine (48x48) resolution, used to
+     * name pieces without templates. All are ratios, so they don't depend on screen size.
+     */
+    private class Shape(val row: Int, val col: Int, val patch: SquarePatch) {
+        /** Height of the piece as a share of the square. */
+        val height: Float
+        /** Width of the top 12% of the piece relative to its widest row (flat rook top vs pointed bishop). */
+        val topWidth: Float
+        /** Share of the silhouette with no mirror partner around its own centre line (knights are lopsided). */
+        val asym: Float
+        val area: Float get() = patch.fgFraction
+
+        init {
+            val n = PatchExtractor.FINE
+            val m = patch.fine
+            val w = IntArray(n) { y -> (0 until n).count { x -> m[y * n + x] > 0.5f } }
+            val top = w.indexOfFirst { it > 0 }.coerceAtLeast(0)
+            val bottom = w.indexOfLast { it > 0 }.coerceAtLeast(top)
+            height = (bottom - top + 1).toFloat() / n
+            val maxW = maxOf(1, w.max()).toFloat()
+            val band = maxOf(1, ((bottom - top + 1) * 0.12f).toInt())
+            topWidth = (top until minOf(n, top + band)).map { w[it] }.average().toFloat() / maxW
+            var sx = 0f; var cnt = 0
+            for (y in 0 until n) for (x in 0 until n) if (m[y * n + x] > 0.5f) { sx += x; cnt++ }
+            val cx = if (cnt > 0) sx / cnt else n / 2f
+            var mis = 0
+            for (y in 0 until n) for (x in 0 until n) {
+                if (m[y * n + x] <= 0.5f) continue
+                val mx = Math.round(2 * cx - x)
+                if (mx !in 0 until n || m[y * n + mx] <= 0.5f) mis++
+            }
+            asym = mis / maxOf(1f, cnt.toFloat())
+        }
+    }
+
+    /**
+     * Learns the piece style from ANY position (a game in progress, a puzzle, a
+     * finished game). Pieces are named by general outline rules that hold for
+     * standard piece sets: pawns are the shortest with a narrow head, rooks have a
+     * flat wide top, knights are lopsided, bishops have a narrow point, queens a
+     * wide crown, and each side's largest remaining piece is its king. Colours come
+     * from brightness, orientation from where each side's pawns stand. The result
+     * must form a legal position, otherwise it is rejected.
+     */
+    fun fromAnyPosition(frame: RgbFrame, knownRect: BoardRect? = null): CalibrationResult {
+        val rect = knownRect ?: BoardLocator.locate(frame)
+            ?: return CalibrationResult.Failure("I can't find a chessboard on the screen yet.", false)
+        val patches = Array(8) { r -> Array(8) { c -> PatchExtractor.extract(frame, rect, r, c) } }
+        val all = patches.flatten()
+
+        // Occupied squares: split foreground amounts into two groups (Otsu).
+        val emptyThr = maxOf(0.08f, otsu(all.map { it.fgFraction }))
+        val shapes = ArrayList<Shape>()
+        for (r in 0 until 8) for (c in 0 until 8) if (patches[r][c].fgFraction >= emptyThr && patches[r][c].fgLuma >= 0) shapes += Shape(r, c, patches[r][c])
+        if (shapes.size < 3) return CalibrationResult.Failure("I can see the board but not enough pieces on it.", true)
+
+        // Colour: brightness of the piece body splits into two groups.
+        val lumaThr = otsu(shapes.map { it.patch.fgLuma })
+        val light = shapes.filter { it.patch.fgLuma >= lumaThr }
+        val darkSet = shapes.filter { it.patch.fgLuma < lumaThr }
+        if (light.isEmpty() || darkSet.isEmpty()) return CalibrationResult.Failure("I can't tell the white pieces from the black ones yet.", true)
+        val wl = light.map { it.patch.fgLuma }.average().toFloat()
+        val bl = darkSet.map { it.patch.fgLuma }.average().toFloat()
+        if (wl - bl < 40f) return CalibrationResult.Failure("I can't tell the white pieces from the black ones yet.", true)
+
+        // Name the pieces. Pawns: clearly the shortest pieces, without a flat top.
+        val hMax = shapes.maxOf { it.height }
+        val hMin = shapes.minOf { it.height }
+        val type = HashMap<Shape, PieceType>()
+        for (s in shapes) if (s.height <= hMin + 0.045f && s.height <= hMax - 0.08f && s.topWidth < 0.55f) type[s] = PieceType.PAWN
+        for (side in listOf(light, darkSet)) {
+            val rest = side.filter { it !in type }
+            // King: each side's biggest piece (a narrow cross on top counts in its favour).
+            val king = rest.maxByOrNull { it.area - 0.3f * it.topWidth }
+                ?: return CalibrationResult.Failure("I can't find both kings yet.", true)
+            type[king] = PieceType.KING
+            for (s in rest) if (s != king) {
+                val rel = s.area / maxOf(0.01f, king.area)
+                type[s] = when {
+                    s.topWidth >= 0.45f && rel <= 0.78f -> PieceType.ROOK
+                    s.asym >= 0.13f -> PieceType.KNIGHT
+                    (rel - 0.74f) * 5f + (s.topWidth - 0.31f) * 6f > 0f -> PieceType.QUEEN
+                    else -> PieceType.BISHOP
+                }
+            }
+        }
+
+        // Orientation: White's pawns stand lower on the screen when White is at the bottom.
+        fun avgRow(list: List<Shape>, t: PieceType) = list.filter { type[it] == t }.map { it.row }.average()
+        val wp = avgRow(light, PieceType.PAWN); val bp = avgRow(darkSet, PieceType.PAWN)
+        val whiteAtBottom = if (!wp.isNaN() && !bp.isNaN()) wp > bp else avgRow(light, PieceType.KING) > avgRow(darkSet, PieceType.KING)
+
+        val templates = shapes.map { type[it]!! to it.patch.mask }
+        val cal = Calibration(rect, whiteAtBottom, templates, emptyThr, wl, bl)
+
+        // Sanity check: the named pieces must make a legal position.
+        val grid = arrayOfNulls<Piece>(64)
+        for (s in shapes) grid[cal.squareAt(s.row, s.col)] = Piece(if (s in light) Side.WHITE else Side.BLACK, type[s]!!)
+        val legal = listOf(Side.WHITE, Side.BLACK).any { side ->
+            val p = Position(grid, side, com.assistivechess.core.chess.CastlingRights.NONE, null, 0, 1)
+            com.assistivechess.core.chess.Fen.isValid(p.toFen())
+        }
+        if (!legal) return CalibrationResult.Failure("I can see the board but couldn't read the pieces with confidence. Start a new game once and I'll learn them.", true)
+        return CalibrationResult.Success(cal)
+    }
+
+    /** Otsu's threshold: the split that best separates values into two groups. */
+    private fun otsu(values: List<Float>): Float {
+        if (values.size < 2) return values.firstOrNull() ?: 0f
+        val sorted = values.sorted()
+        var best = sorted[0]; var bestScore = -1.0
+        for (i in 1 until sorted.size) {
+            val lo = sorted.subList(0, i); val hi = sorted.subList(i, sorted.size)
+            val ml = lo.average(); val mh = hi.average()
+            val score = lo.size.toDouble() * hi.size * (mh - ml) * (mh - ml)
+            if (score > bestScore) { bestScore = score; best = (sorted[i - 1] + sorted[i]) / 2f }
+        }
+        return best
     }
 
     /**

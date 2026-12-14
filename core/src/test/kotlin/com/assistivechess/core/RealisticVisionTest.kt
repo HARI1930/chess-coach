@@ -82,7 +82,7 @@ class RealisticVisionTest {
         var pos = Position.start()
         for (uci in game.take(6)) { val m = Move.parseUci(uci)!!; pos = pos.play(m); repeat(2) { p.onFrame(r.render(pos, true, m)) } }
         repeat(4) { p.onFrame(r.render(Position.start())) }
-        val change = events.filterIsInstance<CoachEvent.PositionChanged>().single()
+        val change = events.last()
         assertTrue(change.speech, change.speech.startsWith("New game"))
         assertEquals(Position.start().placementFen(), p.position.placementFen())
     }
@@ -122,5 +122,35 @@ class RealisticVisionTest {
         p.scanNow(r.render(pos, true, Move.parseUci("e2e4")))
         assertEquals("e2e4", events.filterIsInstance<CoachEvent.MovePlayed>().single().record.move.uci())
         assertTrue(events.last().speech.contains("opponent's move"))
+    }
+
+    @Test fun readsAGameInProgressWithoutEverSeeingTheStart() {
+        val positions = listOf(
+            "r2q1rk1/pp2bppp/2n1pn2/2pp4/3P1B2/2PBPN2/PP1N1PPP/R2QK2R w KQ - 0 9",
+            "8/5pk1/6p1/3R4/8/6P1/5PKP/r7 b - - 0 40",
+            "r1b2rk1/2q1bppp/p2p1n2/np2p3/3PP3/5N1P/PPBN1PP1/R1BQR1K1 w - - 0 13",
+        )
+        for (theme in RealisticRenderer.THEMES.take(2)) for (whiteBottom in listOf(true, false)) for (fen in positions) {
+            val pos = Fen.parse(fen)
+            val p = quietPipeline(ArrayList())
+            val r = p.calibrateFromAny(RealisticRenderer(theme).render(pos, whiteBottom))
+            assertTrue("${theme.name}/$whiteBottom $fen: $r", r is CalibrationResult.Success)
+            assertEquals("${theme.name}/$whiteBottom", pos.placementFen(), p.position.placementFen())
+            assertEquals(whiteBottom, p.calibration!!.whiteAtBottom)
+        }
+    }
+
+    @Test fun midGameStartThenKeepsTrackingMoves() {
+        val r = RealisticRenderer()
+        val events = ArrayList<CoachEvent>()
+        val p = quietPipeline(events)
+        var pos = Fen.parse("r1b2rk1/2q1bppp/p2p1n2/np2p3/3PP3/5N1P/PPBN1PP1/R1BQR1K1 w - - 0 13")
+        assertTrue(p.calibrateFromAny(r.render(pos)) is CalibrationResult.Success)
+        for (uci in listOf("d4d5", "c7c4", "b2b3", "c4c7", "c2d3", "a5b7")) {
+            val m = Move.parseUci(uci)!!
+            pos = pos.play(m)
+            repeat(2) { p.onFrame(r.render(pos, true, m)) }
+        }
+        assertEquals(listOf("d4d5", "c7c4", "b2b3", "c4c7", "c2d3", "a5b7"), events.filterIsInstance<CoachEvent.MovePlayed>().map { it.record.move.uci() })
     }
 }

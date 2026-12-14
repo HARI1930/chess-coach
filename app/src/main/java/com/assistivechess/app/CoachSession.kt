@@ -246,25 +246,35 @@ object CoachSession {
         }
     }
 
-    /** Board search is expensive, so it runs at most every 1.2 s. */
+    /** Board search is expensive, so automatic attempts run at most every 1.2 s. */
     private fun search(p: CoachPipeline, frame: RgbFrame) {
         val now = SystemClock.elapsedRealtime()
         if (now - lastSearchAt < 1200) return
         lastSearchAt = now
-        when (val r = p.calibrateFromStart(frame)) {
-            is CalibrationResult.Success -> { lastBoardFrame = frame; lastSeenRect = r.calibration.rect }
-            is CalibrationResult.Failure -> {
-                if (r.boardFound) {
-                    lastBoardFrame = frame
-                    lastSeenRect = manualRect ?: BoardLocator.locate(frame)
-                    val saved = loadCalibration()
-                    if (saved != null && p.calibrateWithSaved(frame, saved)) return
-                    setState(CoachState.NEED_START, r.reason)
-                } else if (state != CoachState.NEED_START) {
-                    setState(CoachState.SEARCHING, null)
-                }
-            }
+        tryCalibrate(p, frame)
+    }
+
+    /**
+     * Learns the board from this frame, best method first:
+     * 1. starting position (exact piece shapes),
+     * 2. piece shapes saved from an earlier game,
+     * 3. any position, from general piece outlines (a game in progress or a puzzle).
+     */
+    private fun tryCalibrate(p: CoachPipeline, frame: RgbFrame): Boolean {
+        val start = p.calibrateFromStart(frame)
+        if (start is CalibrationResult.Success) { lastBoardFrame = frame; lastSeenRect = start.calibration.rect; return true }
+        if (start is CalibrationResult.Failure && !start.boardFound) {
+            if (state != CoachState.NEED_START) setState(CoachState.SEARCHING, null)
+            return false
         }
+        lastBoardFrame = frame
+        lastSeenRect = manualRect ?: BoardLocator.locate(frame)
+        val saved = loadCalibration()
+        if (saved != null && p.calibrateWithSaved(frame, saved)) return true
+        val any = p.calibrateFromAny(frame)
+        if (any is CalibrationResult.Success) return true
+        setState(CoachState.NEED_START, (any as CalibrationResult.Failure).reason)
+        return false
     }
 
     // ------------------------------------------------------------------ manual board marking
@@ -321,9 +331,18 @@ object CoachSession {
     fun bestMove() {
         if (!capturing) { speaker?.speak("Start coaching first, then open your chess app."); return }
         worker.execute {
-            val p = pipeline ?: return@execute
-            if (!p.isCalibrated) { deliver(com.assistivechess.core.pipeline.CoachEvent.Status("I can't see the board yet. Open your chess app and start a new game once.")); return@execute }
-            p.bestMoveNow(p.lastClearFrame ?: lastBoardFrame)
+            ensurePipeline()
+            val p = pipeline!!
+            if (!p.isCalibrated) {
+                val f = lastAnyFrame
+                if (f == null || !tryCalibrate(p, f)) {
+                    deliver(com.assistivechess.core.pipeline.CoachEvent.Status(
+                        if (state == CoachState.NEED_START) "I can see the board but can't read the pieces yet. Start a new game once and I'll learn them."
+                        else "I can't find a chessboard on the screen. Open your chess game, then press Best move again."))
+                    return@execute
+                }
+            }
+            p.bestMoveNow(p.lastClearFrame ?: lastAnyFrame)
         }
     }
 
@@ -331,16 +350,20 @@ object CoachSession {
     fun scan() {
         if (!capturing) { speaker?.speak("Start coaching first, then open your chess app."); return }
         worker.execute {
-            val p = pipeline ?: return@execute
+            ensurePipeline()
+            val p = pipeline!!
             if (!p.isCalibrated) {
-                lastSearchAt = 0L
+                val f = lastAnyFrame
+                if (f != null && tryCalibrate(p, f)) return@execute // "Board found…" is spoken
                 deliver(com.assistivechess.core.pipeline.CoachEvent.Status(
-                    if (state == CoachState.NEED_START) "I can see a board. Start a new game once so I can learn the pieces." else "Looking for the board. Open your chess app."))
+                    if (state == CoachState.NEED_START) "I can see the board but can't read the pieces yet. Start a new game once and I'll learn them."
+                    else "I can't find a chessboard on the screen. Open your chess game and press Scan again."))
                 return@execute
             }
-            p.scanNow(p.lastClearFrame ?: lastBoardFrame)
+            p.scanNow(p.lastClearFrame ?: lastAnyFrame)
         }
     }
+
     fun describeBoard() = worker.execute { pipeline?.describeBoard() }
     fun repeatLast() = main.post { pipeline?.lastSpeech?.takeIf { it.isNotBlank() }?.let { speaker?.speak(it, interrupt = true) } }
 

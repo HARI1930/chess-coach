@@ -135,6 +135,30 @@ class CoachPipeline(
         return true
     }
 
+    /**
+     * Learns the piece style from whatever is on the board right now (game in
+     * progress, puzzle, finished game) and adopts that position.
+     */
+    fun calibrateFromAny(frame: RgbFrame): CalibrationResult {
+        lastFrame = frame
+        val r = Calibrator.fromAnyPosition(frame, manualRect)
+        if (r !is CalibrationResult.Success) return r
+        val rz = BoardRecognizer(r.calibration)
+        val rec = rz.recognize(frame)
+        val pos = GameTracker.positionFromRecognition(rec, r.calibration.bottomSide)
+            ?: return CalibrationResult.Failure("I can see the board but couldn't read the position yet. Press Scan again.", true)
+        calibration = r.calibration
+        recognizer = rz
+        userSide = r.calibration.bottomSide
+        resetGameState()
+        tracker.reset(pos)
+        lastRecognition = rec
+        lastClearFrame = frame
+        val turn = if (pos.legalMoves().isEmpty()) "The game is over." else if (pos.sideToMove == userSide) "It's your move." else "It's your opponent's move."
+        emit(CoachEvent.Calibrated(userSide, "Board found. You are playing ${userSide.spoken}. $turn"))
+        return r
+    }
+
     fun applyCalibration(cal: Calibration, start: Position) {
         calibration = cal
         recognizer = BoardRecognizer(cal)
@@ -195,6 +219,20 @@ class CoachPipeline(
                 val keep = settings
                 resetGameState()
                 pendingKey = d.key; pendingCount = keep.stableFrames * 2
+                // A new game shows every piece on its home square: re-learn the exact piece
+                // shapes, which also corrects any guess made from a mid-game position.
+                val frame = lastFrame
+                val cal = calibration
+                if (d.isNewGame && frame != null && cal != null) {
+                    val r = Calibrator.fromStartPosition(frame, cal.rect)
+                    if (r is CalibrationResult.Success) {
+                        calibration = r.calibration
+                        recognizer = BoardRecognizer(r.calibration)
+                        userSide = r.calibration.bottomSide
+                        emit(CoachEvent.Calibrated(userSide, "New game. You are playing ${userSide.spoken}."))
+                        return d
+                    }
+                }
                 val text = if (d.isNewGame) "New game. You are playing ${userSide.spoken}." else "New position. ${d.position.sideToMove.spoken} to move."
                 emit(CoachEvent.PositionChanged(d.position, text))
             }
@@ -295,7 +333,7 @@ class CoachPipeline(
         val e = when {
             !settings.mode.allowsLiveAnalysis ->
                 CoachEvent.Status("Best move is off in narrate mode. Choose Puzzles or Bot games on the main screen.")
-            !isCalibrated -> CoachEvent.Status("I can't see the board yet. Open your chess app, then press Scan.")
+            !isCalibrated -> CoachEvent.Status("I haven't read the board yet. Open your chess game, then press Scan.")
             else -> {
                 val pos = syncNow(frame)
                 when {

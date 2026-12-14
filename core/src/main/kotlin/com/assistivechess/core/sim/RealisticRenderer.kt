@@ -96,16 +96,32 @@ class RealisticRenderer(
         }
     }
 
-    /** Silhouettes ~80% of the square, wider than the simple test renderer. */
+    /**
+     * Staunton-style silhouettes in square units (u right, v down, base at v = 0.9):
+     * king tallest with a cross, queen with a crown of balls, bishop with a mitre,
+     * knight a lopsided horse head, rook with a flat crenellated top, pawn shortest.
+     */
     private fun inside(t: PieceType, u: Float, v: Float): Boolean {
-        val cx = (u - 0.5f) / 1.25f; val cy = (v - 0.5f) / 1.25f
-        return when (t) {
-            PieceType.PAWN -> (cx * cx + (cy + 0.08f) * (cy + 0.08f) < 0.02f) || (abs(cx) < 0.09f && cy in -0.05f..0.2f) || (abs(cx) < 0.22f && cy in 0.2f..0.32f)
-            PieceType.KNIGHT -> (abs(cx + 0.06f) < 0.14f && cy in -0.28f..0.32f) || (cx in -0.22f..0.26f && cy in -0.3f..-0.1f && cy < 0.2f - cx) || (abs(cx) < 0.24f && cy in 0.22f..0.32f)
-            PieceType.BISHOP -> (cy in -0.24f..0.24f && abs(cx) < (cy + 0.3f) * 0.42f) || (cx * cx + (cy + 0.3f) * (cy + 0.3f) < 0.004f) || (abs(cx) < 0.24f && cy in 0.24f..0.32f)
-            PieceType.ROOK -> (abs(cx) < 0.18f && cy in -0.16f..0.24f) || (abs(cx) < 0.25f && cy in -0.32f..-0.16f && ((((cx + 0.25f) * 10).toInt()) % 2 == 0)) || (abs(cx) < 0.26f && cy in 0.22f..0.32f)
-            PieceType.QUEEN -> (abs(cx) + abs(cy - 0.02f) < 0.3f) || (abs(cx) < 0.26f && cy in 0.2f..0.32f) || listOf(-0.22f, -0.11f, 0f, 0.11f, 0.22f).any { (cx - it) * (cx - it) + (cy + 0.3f) * (cy + 0.3f) < 0.0025f }
-            PieceType.KING -> (abs(cx) < 0.05f && cy in -0.36f..-0.12f) || (abs(cy + 0.25f) < 0.045f && abs(cx) < 0.13f) || (cy in -0.12f..0.32f && abs(cx) < 0.12f + (cy + 0.12f) * 0.35f)
+        val x = u - 0.5f
+        fun ell(cx: Float, cy: Float, rx: Float, ry: Float) = ((u - cx) / rx).let { it * it } + ((v - cy) / ry).let { it * it } < 1f
+        fun trap(v0: Float, v1: Float, w0: Float, w1: Float): Boolean {
+            if (v < v0 || v > v1) return false
+            val w = w0 + (w1 - w0) * (v - v0) / (v1 - v0)
+            return abs(x) < w
+        }
+        val base = abs(x) < 0.3f && v in 0.8f..0.9f
+        return base || when (t) {
+            PieceType.PAWN -> trap(0.55f, 0.8f, 0.09f, 0.2f) || ell(0.5f, 0.46f, 0.13f, 0.13f)
+            PieceType.ROOK -> trap(0.38f, 0.8f, 0.13f, 0.17f) ||
+                (abs(x) < 0.21f && v in 0.25f..0.38f && !(v < 0.31f && abs(x) in 0.04f..0.09f))
+            PieceType.KNIGHT -> trap(0.42f, 0.8f, 0.13f, 0.22f).let { body -> body && u > 0.36f } ||
+                ell(0.43f, 0.34f, 0.22f, 0.13f) || (u in 0.5f..0.66f && v in 0.2f..0.5f) ||
+                (u in 0.54f..0.62f && v in 0.12f..0.22f)
+            PieceType.BISHOP -> trap(0.5f, 0.8f, 0.1f, 0.22f) || ell(0.5f, 0.37f, 0.15f, 0.19f) || ell(0.5f, 0.14f, 0.045f, 0.045f)
+            PieceType.QUEEN -> trap(0.24f, 0.52f, 0.31f, 0.16f) || trap(0.52f, 0.8f, 0.16f, 0.27f) ||
+                listOf(0.24f, 0.37f, 0.5f, 0.63f, 0.76f).any { ell(it, 0.2f, 0.045f, 0.045f) }
+            PieceType.KING -> trap(0.27f, 0.52f, 0.34f, 0.2f) || trap(0.52f, 0.8f, 0.2f, 0.3f) ||
+                (abs(x) < 0.035f && v in 0.04f..0.27f) || (abs(v - 0.13f) < 0.035f && abs(x) < 0.1f)
         }
     }
 

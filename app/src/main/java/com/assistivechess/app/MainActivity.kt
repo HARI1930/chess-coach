@@ -121,7 +121,7 @@ class MainActivity : Activity() {
         ui.body(tips, "★ Best move: reads the live board and says the strongest move for you (Puzzles and Bot games). It's on the floating card, in the notification, and as a Quick Settings tile (pull down the shade → ✎ edit → drag “Best move” in).\n" +
             "⟳ Scan: re-reads the board now and tells you whose move it is.\n\n" +
             "1. Tap Start coaching and choose “Entire screen” if asked.\n" +
-            "2. Open your chess app and start a NEW game. The coach learns your piece style from the starting position. It's needed only once.\n" +
+            "2. Open your chess game. The coach reads the board by itself, even mid-game. For the most exact reading, let it see a new game's starting position once.\n" +
             "3. Keep the floating card below the board. Drag its title to move it.\n" +
             "4. The mini-board on the card shows what the coach reads. If it doesn't match, tap Find, or use “Mark the board by hand” in What the coach sees.", sp = 16f)
 
@@ -168,7 +168,7 @@ class MainActivity : Activity() {
         ui.statusRow(checklist, sf, if (sf) "Stockfish engine installed" else "Stockfish missing: using the simple built-in engine")
         val snap = CoachSession.snapshot()
         ui.statusRow(checklist, if (snap.hasSavedPieces) true else null,
-            if (snap.hasSavedPieces) "Piece style learned" else "Piece style not learned yet: show a new game once")
+            if (snap.hasSavedPieces) "Piece style learned" else "Piece style: will be learned from your board")
         stateLine.text = CoachSession.state.label
     }
 
